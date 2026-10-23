@@ -85,13 +85,22 @@
 .st-kpi.hero .value { font-size: 2rem; }
 
 /* ---------- charts ---------- */
-.viz { width: 100%; display: block; overflow: visible; }
+/* height: auto, because frame() measures the card with its padding, so the
+   drawing is scaled down a few percent to fit; a fixed height would leave that
+   difference as blank space above and below, which on a tall chart is a lot. */
+.viz { width: 100%; height: auto; display: block; overflow: visible; }
 .viz text { font-family: var(--sans); font-size: 11px; fill: var(--ink-muted); }
 .viz .val { fill: var(--ink-2); font-weight: 600; }
 .viz .lab { fill: var(--ink-2); }
 .viz .grid line { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
 .viz .base { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
 .viz .hit { fill: transparent; cursor: pointer; }
+/* The hit rect under each bar is what carries the tooltip and the click, but
+   the bar and its labels are drawn on top of it (the bar has to follow its
+   hit rect for the :hover rule below). Left to themselves they swallow the
+   pointer, so the tooltip vanished exactly when the pointer reached the bar
+   or its number. Nothing drawn as a mark or as text is a target of its own. */
+.viz .mark, .viz text { pointer-events: none; }
 .viz .mark { transition: opacity 0.12s ease; }
 .viz .hit:hover + .mark, .viz .mark.hover { opacity: 0.75; }
 .viz .cross { stroke: var(--axis); stroke-width: 1; }

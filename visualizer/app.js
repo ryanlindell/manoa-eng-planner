@@ -1088,7 +1088,7 @@
   // (the Difficulty button, the node colors, the details section) stays off.
   // Difficulty is a 1-5 average; a course needs DIFF_MIN_REVIEWS reviews to
   // count as rated. The cut-offs match the planner's.
-  var DIFF_MIN_REVIEWS = 5, DIFF_LIGHT = 2.8, DIFF_HARD = 3.7, DIFF_VERY_HARD = 4.2;
+  var DIFF_MIN_REVIEWS = 3, DIFF_LIGHT = 2.8, DIFF_HARD = 3.7, DIFF_VERY_HARD = 4.2;
   var DIFF_BANDS = ["light", "typical", "hard", "vhard"];
   var DIFF_BAND_LABEL = { light: "lighter than most", typical: "typical", hard: "hard", vhard: "very hard" };
   var DIFF_VIEW_KEY = "prereqMapDifficultyView";

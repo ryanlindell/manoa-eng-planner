@@ -122,7 +122,7 @@ const PICKER_ROW_LIMIT = 150;
 // Difficulty is a 1-5 average of self-selected reviews. Fewer reviews than
 // DIFF_MIN_REVIEWS and a course counts as unrated. About a quarter of rated
 // courses sit at DIFF_HARD or above.
-const DIFF_MIN_REVIEWS = 5;
+const DIFF_MIN_REVIEWS = 3;
 const DIFF_LIGHT = 2.8;
 const DIFF_HARD = 3.7;
 const DIFF_VERY_HARD = 4.2;
@@ -130,8 +130,33 @@ const DIFF_BAND_LABEL = { light: "lighter than most", typical: "typical", hard: 
 // A semester is flagged once this many credits of hard-rated courses pile up
 // in it (or three such courses, whatever their credits).
 const DIFF_HARD_CREDITS = 10;
+// Rule check: a course is called out when another season it regularly runs
+// in is expected to be this much easier (a full point makes it a warning),
+// or when whoever mostly teaches it in the planned season is rated this low
+// for quality by at least DIFF_MIN_INSTRUCTOR_REVIEWS reviewers (a higher bar
+// than a course needs: this names a person).
+const DIFF_SEASON_GAP = 0.5;
+const DIFF_LOW_QUALITY = 2.5;
+const DIFF_MIN_INSTRUCTOR_REVIEWS = 5;
+const SEASONS_ALL = ["Fall", "Spring", "Summer"];
 // Course-level filters in the picker. Graduate courses (only ECE's are in
 // the planner's data) share one "500+" chip.
+// The picker's "Sort" choices. `diff` ones need the local difficulty file and
+// are left out without it. Each compares two picker rows; a course with no
+// value for the thing being sorted on (no credits listed, no rating) goes
+// after every course that has one, and ties fall back to the course code.
+const PICKER_SORTS = [
+  { id: "best", label: "Best match" },
+  { id: "code", label: "Code" },
+  { id: "name", label: "Name" },
+  { id: "credits", label: "Credits: fewest first", key: (r) => r.credits },
+  { id: "credits-desc", label: "Credits: most first", key: (r) => r.credits, desc: true },
+  { id: "easy", label: "Difficulty: easiest first", key: (r) => r.diff, diff: true },
+  { id: "hard", label: "Difficulty: hardest first", key: (r) => r.diff, desc: true, diff: true },
+  { id: "credits-easy", label: "Credits, then easiest", key: (r) => r.credits, then: (r) => r.diff, diff: true },
+  { id: "load", label: "Workload: credits × difficulty, lightest first", key: (r) => (r.credits == null || r.diff == null ? null : r.credits * r.diff), diff: true },
+];
+
 const LEVELS = [[1, "100"], [2, "200"], [3, "300"], [4, "400"], [5, "500+"]];
 
 // 1 for a 100-level course ... 5 for anything numbered 500 or above.
@@ -149,6 +174,8 @@ let plan = null;
 let library = null;
 let checkOn = false;
 let picker = null;
+// How the picker's list is ordered: kept between openings (not saved).
+let pickerSort = "best";
 let detailItemId = null;
 let lastSemesterId = null;
 let dragItemId = null;
@@ -1065,12 +1092,21 @@ function timetableCheck(codes, termIndex) {
 }
 
 // ---------- difficulty (local only) ----------
+//
+// Two levels. A course has an average difficulty over every review of it,
+// whoever taught it. It also has "seasons": going by who STAR shows teaching
+// it in past Falls, Springs and Summers, the difficulty and quality a student
+// registering in that season could expect (the section-weighted average of
+// those instructors' own ratings). Where a season has that, it is what the
+// planner uses for a course placed in a semester of that season, because who
+// teaches a course is most of the difference in how hard it is; the course
+// average is the fallback. See scripts/private/build_planner_difficulty.py.
 
 function diffOf(code) {
   return (difficulty && code && difficulty.courses[code]) || null;
 }
 
-// The course's numbers, or null when too few reviews back them.
+// The course's average, or null when too few reviews back it.
 function diffRated(code) {
   const d = diffOf(code);
   return d && d.n >= DIFF_MIN_REVIEWS ? d : null;
@@ -1080,43 +1116,102 @@ function diffBand(d) {
   return d >= DIFF_VERY_HARD ? "vhard" : d >= DIFF_HARD ? "hard" : d < DIFF_LIGHT ? "light" : "typical";
 }
 
-function diffLine(code, d) {
-  return `${code}: difficulty ${d.d.toFixed(1)} of 5 (${DIFF_BAND_LABEL[diffBand(d.d)]}), from ${plural(d.n, "review")}`;
+function seasonOfSem(sem) {
+  return sem && !sem.transfer ? parseTerm(sem.term).season : null;
 }
 
-// A tooltip: the course's rating, or why there isn't one.
-function diffTip(code) {
-  const d = diffOf(code);
-  if (!d || !d.n) {
+// A season's figures are only leaned on when most of the sections behind
+// them were taught by someone reviewed for this very course. Ratings carried
+// over from an instructor's other courses (all there is for most labs and
+// project courses) are shown in the details, but judge nothing.
+function seasonSolid(s) {
+  return !!s && s.d != null && s.own >= 0.5;
+}
+
+// What taking `code` in a `season` is expected to be like: {d, q, basis, s, c}.
+// basis is "season" (from who teaches it then; s is that season's record) or
+// "course" (the course's average). Null when neither has enough behind it.
+function diffFor(code, season) {
+  const c = diffOf(code);
+  if (!c) {
+    return null;
+  }
+  const s = (season && c.seasons && c.seasons[season]) || null;
+  if (seasonSolid(s)) {
+    return { d: s.d, q: s.q, basis: "season", season, s, c };
+  }
+  return c.n >= DIFF_MIN_REVIEWS ? { d: c.d, q: c.q, basis: "course", season: null, s, c } : null;
+}
+
+// "A. Name (4 of 6 sections), B. Name (2)": who has taught it in a season.
+function whoText(s, max) {
+  const shown = s.who.slice(0, max || 3).map((w, i) => `${w.name} (${w.sections}${i ? "" : ` of ${plural(s.sections, "section")}`})`);
+  return shown.join(", ") + (s.who.length > shown.length ? ` +${s.who.length - shown.length} more` : "");
+}
+
+// The other seasons a course regularly runs in, with what to expect there.
+function seasonAlternatives(code, season) {
+  const c = diffOf(code);
+  if (!c || !c.seasons) {
+    return [];
+  }
+  return SEASONS_ALL.filter((name) => name !== season && seasonSolid(c.seasons[name]) && c.seasons[name].ran >= 2)
+    .map((name) => ({ season: name, s: c.seasons[name], d: c.seasons[name].d, q: c.seasons[name].q }));
+}
+
+function diffLine(code, e) {
+  return `${code}: ${e.d.toFixed(1)} of 5 (${DIFF_BAND_LABEL[diffBand(e.d)]}) — ` + (e.basis === "season"
+    ? `going by who teaches it in ${e.season}: ${whoText(e.s, 2)}`
+    : `the course's average over ${plural(e.c.n, "review")}`);
+}
+
+// A tooltip: what to expect in `season`, the course's average, and the
+// other seasons side by side. Or why there's nothing to show.
+function diffTip(code, season) {
+  const c = diffOf(code);
+  const e = diffFor(code, season);
+  if (!c || (!e && !c.n)) {
     return "No Rate My Professors reviews collected for this course.";
   }
-  if (d.n < DIFF_MIN_REVIEWS) {
-    return `Only ${plural(d.n, "review")} (difficulty ${d.d.toFixed(1)}): too few to rate.`;
+  if (!e) {
+    return `Only ${plural(c.n, "review")} (difficulty ${c.d.toFixed(1)}): too few to rate.`;
   }
-  const recent = d.by.filter((b) => b.taught && !b.overall && b.n >= 3).slice(0, 3)
-    .map((b) => `  ${b.name}: ${b.d.toFixed(1)} (${b.n}), last taught ${b.taught}`);
-  return [`Difficulty ${d.d.toFixed(1)} of 5: ${DIFF_BAND_LABEL[diffBand(d.d)]}`,
-    `${plural(d.n, "review")}, ${d.first}–${d.last} · ${Math.round(d.hard * 100)}% rated it 4 or 5 · quality ${d.q.toFixed(1)}`]
-    .concat(recent.length ? ["By instructor:"].concat(recent) : []).join("\n");
+  const lines = [];
+  if (e.basis === "season") {
+    lines.push(`Expected difficulty in ${season}: ${e.d.toFixed(1)} of 5 (${DIFF_BAND_LABEL[diffBand(e.d)]}), quality ${e.q.toFixed(1)}`);
+    lines.push(`Taught in ${season} by ${whoText(e.s, 3)}`);
+  } else {
+    lines.push(`Difficulty ${e.d.toFixed(1)} of 5: ${DIFF_BAND_LABEL[diffBand(e.d)]} (course average${season ? `; no instructor ratings to go on for ${season}` : ""})`);
+  }
+  if (c.n) {
+    lines.push(`All ${plural(c.n, "review")} of the course, ${c.first}–${c.last}: ${c.d.toFixed(1)} · ${Math.round(c.hard * 100)}% rated it 4 or 5`);
+  }
+  const others = seasonAlternatives(code, e.basis === "season" ? season : null);
+  if (others.length) {
+    lines.push(`${e.basis === "season" ? "Other seasons" : "By season"}: ${others.map((a) => `${a.season} ${a.d.toFixed(1)}`).join(" · ")}`);
+  }
+  return lines.join("\n");
 }
 
-// How a semester adds up: its rated courses, their credit-weighted average,
-// and the hard ones. level is "high" when the hard courses pile up, "mid"
-// for two of them or a hard average, otherwise "low". Null when nothing in it is rated.
-function semesterDifficulty(sem) {
+// How a set of items adds up in a semester: the rated courses (each at what
+// is expected in that semester's season), their credit-weighted average, and
+// the hard ones. level is "high" when the hard courses pile up, "mid" for
+// two of them or a hard average, otherwise "low". Null when nothing is rated.
+function semesterLoad(sem, items) {
   if (!difficulty || sem.transfer || sem.gap) {
     return null;
   }
+  const season = seasonOfSem(sem);
   const rated = [];
   const seen = new Set();
   let unrated = 0;
-  sem.items.forEach((item) => {
-    const d = item.code && !seen.has(item.code) ? diffRated(item.code) : null;
+  items.forEach((item) => {
+    const e = item.code && !seen.has(item.code) ? diffFor(item.code, season) : null;
     if (item.code) {
       seen.add(item.code);
     }
-    if (d) {
-      rated.push({ code: item.code, d, credits: creditsOf(item) });
+    if (e) {
+      rated.push({ code: item.code, e, d: e.d, credits: creditsOf(item) });
     } else {
       unrated += 1;
     }
@@ -1126,57 +1221,180 @@ function semesterDifficulty(sem) {
   }
   const credits = rated.reduce((sum, r) => sum + r.credits, 0);
   const avg = credits
-    ? rated.reduce((sum, r) => sum + r.d.d * r.credits, 0) / credits
-    : rated.reduce((sum, r) => sum + r.d.d, 0) / rated.length;
-  const hard = rated.filter((r) => r.d.d >= DIFF_HARD).sort((a, b) => b.d.d - a.d.d);
+    ? rated.reduce((sum, r) => sum + r.d * r.credits, 0) / credits
+    : rated.reduce((sum, r) => sum + r.d, 0) / rated.length;
+  const hard = rated.filter((r) => r.d >= DIFF_HARD).sort((a, b) => b.d - a.d);
   const hardCredits = hard.reduce((sum, r) => sum + r.credits, 0);
   const level = hard.length >= 3 || hardCredits >= DIFF_HARD_CREDITS ? "high" : hard.length === 2 || (rated.length >= 2 && avg >= DIFF_HARD) ? "mid" : "low";
   return { rated, unrated, avg, hard, hardCredits, level };
 }
 
-// The course-details block: the course's numbers, then who teaches it.
-function difficultyNode(code) {
-  const d = diffOf(code);
-  const wrap = el("div", "diff-detail");
-  if (!d || !d.n) {
-    wrap.appendChild(el("div", "detail-note", "No reviews collected for this course."));
-  } else {
-    const head = el("div", "diff-head");
-    head.appendChild(el("span", `tag tag-diff band-${d.n >= DIFF_MIN_REVIEWS ? diffBand(d.d) : "none"}`, `${d.d.toFixed(1)} of 5`));
-    head.appendChild(document.createTextNode(d.n >= DIFF_MIN_REVIEWS
-      ? ` ${DIFF_BAND_LABEL[diffBand(d.d)]} · ${Math.round(d.hard * 100)}% of ${plural(d.n, "review")} rated it 4 or 5 · quality ${d.q.toFixed(1)} · ${Math.round(d.again * 100)}% would take it again · ${d.first}–${d.last}`
-      : ` from only ${plural(d.n, "review")}: too few to read much into`));
-    wrap.appendChild(head);
+function semesterDifficulty(sem) {
+  return semesterLoad(sem, sem.items);
+}
+
+function diffTag(d, text) {
+  return el("span", `tag tag-diff band-${diffBand(d)}`, text || d.toFixed(1));
+}
+
+function diffTable(headers, cls) {
+  const table = el("table", `diff-table${cls ? ` ${cls}` : ""}`);
+  const hr = el("tr");
+  headers.forEach((h) => hr.appendChild(el("th", null, h)));
+  table.appendChild(hr);
+  return table;
+}
+
+// The course-details section, in four parts: what to expect where it sits
+// now, the same course season by season, what moving it to each other
+// semester of the plan would do, and everyone who teaches it.
+function difficultySection(item, sem, update) {
+  const code = item.code;
+  const c = diffOf(code);
+  const wrap = el("section", "diff-section");
+  wrap.appendChild(el("h4", "diff-title", "Difficulty"));
+  const sub = (text) => wrap.appendChild(el("h5", "diff-sub", text));
+  const note = (text, cls) => wrap.appendChild(el("div", `detail-note${cls ? ` ${cls}` : ""}`, text));
+  if (!c || (!c.n && !Object.keys(c.seasons || {}).length)) {
+    note("No Rate My Professors reviews collected for this course or the people who teach it.");
+    return wrap;
   }
-  const all = (d && d.by) || [];
-  const by = all.slice(0, 8);
-  if (by.length) {
-    const table = el("table", "diff-table");
-    const hr = el("tr");
-    ["Instructor", "Last taught it", "Difficulty", "Quality", "Reviews"].forEach((h) => hr.appendChild(el("th", null, h)));
-    table.appendChild(hr);
-    by.forEach((b) => {
-      const tr = el("tr", b.n < 3 ? "thin" : null);
-      tr.appendChild(el("td", null, b.name));
-      tr.appendChild(el("td", null, b.taught || `not since ${difficulty.star_terms[0]}`));
-      tr.appendChild(el("td", null, b.d.toFixed(1)));
-      tr.appendChild(el("td", null, b.q.toFixed(1)));
-      tr.appendChild(el("td", null, b.overall ? `${b.n}, none for this course` : String(b.n)));
+  const season = seasonOfSem(sem);
+  const here = diffFor(code, season);
+
+  const head = el("div", "diff-head");
+  if (here) {
+    head.appendChild(diffTag(here.d, `${here.d.toFixed(1)} of 5`));
+    head.appendChild(document.createTextNode(here.basis === "season"
+      ? ` expected in ${semesterName(sem)} — ${DIFF_BAND_LABEL[diffBand(here.d)]}, quality ${here.q.toFixed(1)}, going by who has taught it in ${season}.`
+      : ` ${DIFF_BAND_LABEL[diffBand(here.d)]} — the course's average${season ? `; there are no instructor ratings to go on for ${season}` : ""}.`));
+  } else {
+    head.appendChild(document.createTextNode(c.n ? `Only ${plural(c.n, "review")} of this course: too few to rate.` : "No reviews of this course itself."));
+  }
+  wrap.appendChild(head);
+  if (c.n >= DIFF_MIN_REVIEWS) {
+    note(`All ${plural(c.n, "review")} of the course, ${c.first}–${c.last}, whoever taught it: difficulty ${c.d.toFixed(1)} · ${Math.round(c.hard * 100)}% rated it 4 or 5 · quality ${c.q.toFixed(1)} · ${Math.round(c.again * 100)}% would take it again.`);
+  }
+
+  const seasons = SEASONS_ALL.filter((name) => c.seasons && c.seasons[name]);
+  if (seasons.length) {
+    sub("By season");
+    const table = diffTable(["Season", "Ran", "Difficulty", "Quality", "Who has taught it"]);
+    let starred = false;
+    seasons.forEach((name) => {
+      const s = c.seasons[name];
+      const tr = el("tr", name === season ? "current" : null);
+      tr.appendChild(el("td", null, name + (name === season ? " (planned)" : "")));
+      tr.appendChild(el("td", null, `${s.ran} of ${s.of}`));
+      const dc = el("td");
+      if (seasonSolid(s)) {
+        dc.appendChild(diffTag(s.d));
+      } else {
+        dc.textContent = s.d != null ? `${s.d.toFixed(1)}*` : "–";
+        starred = starred || s.d != null;
+      }
+      tr.appendChild(dc);
+      tr.appendChild(el("td", null, s.q != null ? s.q.toFixed(1) + (seasonSolid(s) ? "" : "*") : "–"));
+      const who = el("td", "who");
+      s.who.slice(0, 4).forEach((w) => {
+        who.appendChild(el("div", null, `${w.name} — ${plural(w.sections, "section")}` +
+          (w.basis ? ` · ${w.d.toFixed(1)} difficulty, ${w.q.toFixed(1)} quality (${w.n}${w.basis === "overall" ? ", all their courses" : ""})` : " · no ratings")));
+      });
+      if (s.who.length > 4) {
+        who.appendChild(el("div", null, `+${s.who.length - 4} more`));
+      }
+      tr.appendChild(who);
       table.appendChild(tr);
     });
     wrap.appendChild(table);
-    if (all.length > by.length) {
-      wrap.appendChild(el("div", "detail-note", `…and ${all.length - by.length} more.`));
+    if (starred) {
+      note("* From these instructors' reviews for other courses, not this one: shown for reference, and not what the planner judges the course by.");
+    }
+    const known = seasons.filter((name) => seasonSolid(c.seasons[name]) && c.seasons[name].ran >= 2).sort((a, b) => c.seasons[a].d - c.seasons[b].d);
+    if (known.length >= 2) {
+      const lo = known[0];
+      const hi = known[known.length - 1];
+      const gap = c.seasons[hi].d - c.seasons[lo].d;
+      note(gap >= DIFF_SEASON_GAP
+        ? `${hi} looks ${gap.toFixed(1)} harder than ${lo} (${c.seasons[hi].d.toFixed(1)} against ${c.seasons[lo].d.toFixed(1)}): different people teach it.`
+        : `Much the same whichever season you take it (${known.map((name) => `${name} ${c.seasons[name].d.toFixed(1)}`).join(", ")}).`,
+      gap >= DIFF_SEASON_GAP ? "warn" : null);
+    }
+    note(`“Ran” counts ${difficulty.star_terms[0]} – ${difficulty.star_terms[1]}. Difficulty and quality are those instructors' ratings weighted by the sections each taught; a blank means under half the sections had a rated instructor.`);
+  }
+
+  // What each semester of the plan would look like with this course in it.
+  const spots = openSemesters().filter((x) => !x.transfer && !x.gap && !isCompleted(x));
+  if (spots.length > 1 || (spots.length === 1 && spots[0].id !== sem.id)) {
+    sub("If you took it in another semester");
+    const table = diffTable(["Semester", "This course", "That semester with it", "", ""]);
+    spots.forEach((spot) => {
+      const mine = spot.id === sem.id;
+      const there = diffFor(code, seasonOfSem(spot));
+      const load = semesterLoad(spot, mine ? spot.items : spot.items.concat([item]));
+      const tr = el("tr", mine ? "current" : null);
+      tr.appendChild(el("td", null, semesterName(spot)));
+      const dc = el("td");
+      if (there) {
+        dc.appendChild(diffTag(there.d));
+        if (here && !mine && Math.abs(there.d - here.d) >= 0.05) {
+          dc.appendChild(el("span", `diff-delta ${there.d < here.d ? "down" : "up"}`, ` ${there.d < here.d ? "−" : "+"}${Math.abs(there.d - here.d).toFixed(1)}`));
+        }
+      } else {
+        dc.textContent = "–";
+      }
+      tr.appendChild(dc);
+      const lc = el("td");
+      if (load) {
+        lc.appendChild(el("span", `diff-level level-${load.level}`, load.avg.toFixed(1)));
+        lc.appendChild(document.createTextNode(` avg · ${load.hard.length} hard`));
+      } else {
+        lc.textContent = "–";
+      }
+      tr.appendChild(lc);
+      const index = plan.semesters.indexOf(spot);
+      const runs = star ? seasonStatus(code, seasonOfSem(spot)) : "unknown";
+      const pre = prereqStatus(code, index, view.pos, isSummer(spot));
+      const snag = runs === "no" ? `hasn't run in a ${seasonOfSem(spot)}` : pre.ok === false && !pre.unsure ? (pre.consentOnly ? "needs consent" : `needs ${pre.missing.join(", ")} first`) : runs === "some" ? `only some ${seasonOfSem(spot)}s` : "";
+      tr.appendChild(el("td", snag ? "snag" : null, snag));
+      const act = el("td");
+      if (mine) {
+        act.textContent = "here now";
+      } else {
+        const move = el("button", "btn small", "Move");
+        move.type = "button";
+        move.title = `Move ${code} to ${semesterName(spot)}`;
+        move.addEventListener("click", () => update(() => moveItem(item.id, spot.id)));
+        act.appendChild(move);
+      }
+      tr.appendChild(act);
+      table.appendChild(tr);
+    });
+    wrap.appendChild(table);
+    note("“This course” is what to expect in that semester's season, with the change from where it is now. “That semester with it” is the credit-weighted average of its rated courses and how many of them are hard.");
+  }
+
+  const by = (c.by || []).slice(0, 8);
+  if (by.length) {
+    sub("Everyone who teaches it");
+    const table = diffTable(["Instructor", "Last taught it", "Difficulty", "Quality", "Reviews"]);
+    by.forEach((b) => {
+      const tr = el("tr", b.n < 3 ? "thin" : null);
+      [b.name, b.taught || `not since ${difficulty.star_terms[0]}`, b.d.toFixed(1), b.q.toFixed(1), b.overall ? `${b.n}, none for this course` : String(b.n)]
+        .forEach((text) => tr.appendChild(el("td", null, text)));
+      table.appendChild(tr);
+    });
+    wrap.appendChild(table);
+    if (c.by.length > by.length) {
+      note(`…and ${c.by.length - by.length} more.`);
     }
   }
-  const note = el("div", "detail-note");
-  note.appendChild(document.createTextNode(`Rate My Professors, collected ${difficulty.collected}. Self-selected reviews: read the count before the score. Local only. `));
+  const foot = note(`Rate My Professors, collected ${difficulty.collected}. Self-selected reviews, and departments change who teaches what: read the counts, and treat this as a lean, not a forecast. Local only. `);
   const link = el("a", null, "Comments and themes");
   link.href = "../visualizer/analysis.html#profs";
   link.target = "_blank";
   link.rel = "noopener";
-  note.appendChild(link);
-  wrap.appendChild(note);
+  foot.appendChild(link);
   return wrap;
 }
 
@@ -1564,6 +1782,10 @@ function evaluatePremed(courses, used) {
   return { groups, recommended, support };
 }
 
+function premedRequiredCodes() {
+  return Array.from(new Set([].concat(...PREMED.groups.map((g) => [].concat(...g.slots)))));
+}
+
 function premedCodes() {
   const codes = [].concat(...PREMED.groups.map((g) => [].concat(...g.slots)), ...PREMED.recommended.map((r) => r.codes));
   return Array.from(new Set(codes));
@@ -1757,24 +1979,70 @@ function runChecks(ev) {
     } else if (credits > 9) {
       add("warn", "Credit load", `${sem.term} has ${credits} credits, a lot for a summer.`, where);
     }
-    // Hard courses piling up (local only: needs the difficulty file).
+    // Hard courses piling up (local only: needs the difficulty file). Each
+    // course counts at what is expected in this semester's season.
     const load = semesterDifficulty(sem);
     if (load && load.hard.length >= 2) {
-      const names = load.hard.map((r) => `${r.code} (${r.d.d.toFixed(1)})`).join(", ");
+      const names = load.hard.map((r) => `${r.code} (${r.d.toFixed(1)})`).join(", ");
       const heavy = credits >= HEAVY_CREDITS - 1;
       if (load.level === "high" || heavy) {
-        add("warn", "Difficulty", `${sem.term} stacks ${load.hard.length} courses reviewers rate hard — ${names} — ${load.hardCredits} of its ${credits} credits${heavy && load.level !== "high" ? ", in an already heavy semester" : ""}. Consider moving one.`, where);
+        add("warn", "Difficulty", `${sem.term} stacks ${load.hard.length} courses expected to be hard — ${names} — ${load.hardCredits} of its ${credits} credits${heavy && load.level !== "high" ? ", in an already heavy semester" : ""}. Consider moving one.`, where);
       } else {
-        add("info", "Difficulty", `${sem.term} has two courses reviewers rate hard: ${names}.`, where);
+        add("info", "Difficulty", `${sem.term} has two courses expected to be hard: ${names}.`, where);
       }
       explain([
-        { title: "Every rated course this semester", lines: load.rated.slice().sort((a, b) => b.d.d - a.d.d).map((r) => diffLine(r.code, r.d)) },
+        { title: "Every rated course this semester", lines: load.rated.slice().sort((a, b) => b.d - a.d).map((r) => diffLine(r.code, r.e)) },
         { title: "How this is judged", lines: [
-          `Difficulty is the average 1–5 score Rate My Professors reviewers gave the course, across every instructor; ${DIFF_HARD.toFixed(1)} and up counts as hard (about a quarter of rated courses).`,
+          `A course's difficulty here is what its ${season} instructors are rated (1–5, Rate My Professors), weighted by the sections each taught; where that isn't known, the average of every review of the course. ${DIFF_HARD.toFixed(1)} and up counts as hard.`,
           `A semester is flagged at three hard courses or ${DIFF_HARD_CREDITS} hard credits.${load.unrated ? ` ${plural(load.unrated, "course")} here ${load.unrated === 1 ? "has" : "have"} too few reviews to rate and ${load.unrated === 1 ? "isn't" : "aren't"} counted either way.` : ""}`,
-          "Reviews are self-selected and who teaches a course changes how hard it is: open a course for its instructors.",
+          "Reviews are self-selected, and departments change who teaches what: open a course for the detail.",
         ] },
       ]);
+    }
+    // Course by course: is another season it runs in expected to be easier,
+    // and how is whoever teaches it in this one rated?
+    if (difficulty) {
+      const done = new Set();
+      sem.items.forEach((item) => {
+        const here = item.code && !done.has(item.code) ? diffFor(item.code, season) : null;
+        done.add(item.code);
+        if (!here || here.basis !== "season") {
+          return;
+        }
+        const code = item.code;
+        // Against the other regular semester only: a summer section is a
+        // different commitment, and one instructor's handful of them is thin.
+        const others = seasonAlternatives(code, season).filter((a) => a.season !== "Summer" && (!star || seasonStatus(code, a.season) !== "no"));
+        const easier = others.slice().sort((a, b) => a.d - b.d)[0];
+        const gap = easier ? here.d - easier.d : 0;
+        const lead = here.s.who[0];
+        const poor = lead.basis && lead.n >= DIFF_MIN_INSTRUCTOR_REVIEWS && lead.q <= DIFF_LOW_QUALITY && lead.sections / here.s.sections >= 0.5;
+        const better = others.filter((a) => a.q - here.q >= 1).sort((a, b) => b.q - a.q)[0];
+        if (gap >= DIFF_SEASON_GAP) {
+          add(gap >= 1 ? "warn" : "info", "Difficulty",
+            `${code} is expected to be harder in ${season} than in ${easier.season}: ${here.d.toFixed(1)} against ${easier.d.toFixed(1)} of 5 (quality ${here.q.toFixed(1)} against ${easier.q.toFixed(1)}). ${season} has been ${whoText(here.s, 2)}; ${easier.season}, ${whoText(easier.s, 2)}.`,
+            { itemId: item.id });
+        } else if (poor) {
+          add("info", "Difficulty",
+            `${code} in ${season} has mostly been taught by ${lead.name}, whom reviewers rate ${lead.q.toFixed(1)} of 5 for quality (${plural(lead.n, "review")}${lead.basis === "overall" ? " across their courses" : ""}).` +
+              (better ? ` In ${better.season} it has been ${whoText(better.s, 2)}, rated ${better.q.toFixed(1)}.` : ""),
+            { itemId: item.id });
+        } else {
+          return;
+        }
+        explain([
+          { title: `${code} season by season`, lines: SEASONS_ALL.filter((name) => here.c.seasons[name]).map((name) => {
+            const x = here.c.seasons[name];
+            return `${name}${name === season ? " (planned)" : ""}: ` + (seasonSolid(x) ? `difficulty ${x.d.toFixed(1)}, quality ${x.q.toFixed(1)}` : "not enough rated instructors") +
+              ` — ran ${x.ran} of ${x.of} ${name} terms; ${whoText(x, 3)}`;
+          }) },
+          { title: "How this is judged", lines: [
+            "Each season's figures are the ratings of the people STAR shows teaching the course in that season, weighted by the sections each taught: their reviews for this course when there are three or more, otherwise all their reviews.",
+            `A course is flagged when another season it has run in at least twice is expected to be ${DIFF_SEASON_GAP.toFixed(1)}+ easier (a warning at a full point), or when whoever taught most of its sections is rated ${DIFF_LOW_QUALITY.toFixed(1)} or lower for quality.`,
+            "This is a lean, not a forecast: teaching assignments change, and reviewers choose to post. Open the course to compare semesters and move it.",
+          ] },
+        ]);
+      });
     }
     if (!star) {
       return;
@@ -2405,10 +2673,10 @@ function renderTile(item, sem) {
       tag.title = `${FOCUS_NAME[letter]} (${letter} Focus)`;
       tags.appendChild(tag);
     });
-    const d = diffRated(item.code);
-    if (d) {
-      const tag = el("span", `tag tag-diff band-${diffBand(d.d)}`, d.d.toFixed(1));
-      tag.title = diffTip(item.code);
+    const e = diffFor(item.code, seasonOfSem(sem));
+    if (e) {
+      const tag = diffTag(e.d);
+      tag.title = diffTip(item.code, seasonOfSem(sem));
       tags.appendChild(tag);
     }
   }
@@ -2537,8 +2805,8 @@ function renderSemester(sem) {
     line.appendChild(document.createTextNode(load.hard.length
       ? ` · ${load.hard.length} hard: ${load.hard.map((r) => r.code).join(", ")}`
       : " · no hard-rated courses"));
-    line.title = [`Credit-weighted average of the ${plural(load.rated.length, "rated course")} (1–5, Rate My Professors):`]
-      .concat(load.rated.slice().sort((a, b) => b.d.d - a.d.d).map((r) => `• ${diffLine(r.code, r.d)}`))
+    line.title = [`Credit-weighted average of the ${plural(load.rated.length, "rated course")} (1–5, Rate My Professors), each at what its ${seasonOfSem(sem)} instructors are rated where that's known:`]
+      .concat(load.rated.slice().sort((a, b) => b.d - a.d).map((r) => `• ${diffLine(r.code, r.e)}`))
       .concat(load.unrated ? [`${plural(load.unrated, "course")} without enough reviews ${load.unrated === 1 ? "isn't" : "aren't"} counted.`] : [])
       .join("\n");
     box.appendChild(line);
@@ -3049,7 +3317,10 @@ function presetCodes(preset) {
     return pool.kind === "all" ? codes : codes.filter((code) => !v.fixedCodes.has(code));
   }
   switch (preset) {
-    case "fixed": return [].concat(...v.fixedGroups);
+    // With pre-med on, JABSOM's prerequisites are required courses too: a
+    // student looking for BIOL 172 under "Required courses" should find it.
+    // (Its recommended subjects stay under the Pre-med filter alone.)
+    case "fixed": return Array.from(new Set([].concat(...v.fixedGroups, ...(plan.premed ? premedRequiredCodes() : []))));
     case "FG": return tagged(["FGA", "FGB", "FGC"]);
     case "DHDL": return tagged(["DH", "DL"]);
     case "DS": return tagged(["DS"]).filter(countsAsSecondDs);
@@ -3154,10 +3425,25 @@ function renderPicker() {
     });
   }
 
+  const sortSel = $("picker-sort");
+  const sorts = PICKER_SORTS.filter((o) => !o.diff || difficulty);
+  if (!sorts.some((o) => o.id === pickerSort)) {
+    pickerSort = "best";
+  }
+  if (sortSel) {
+    sortSel.innerHTML = "";
+    sorts.forEach((o) => {
+      const opt = el("option", null, o.label);
+      opt.value = o.id;
+      sortSel.appendChild(opt);
+    });
+    sortSel.value = pickerSort;
+    sortSel.title = "Best match keeps unmet requirements, courses that run this season and courses you're ready for at the top";
+  }
   $("picker-runs").parentElement.hidden = !season || !star;
   $("picker-runs-label").textContent = `Runs in ${season || ""}`;
   $("picker-ready").parentElement.hidden = semIndex < 0;
-  const hintOf = (p) => p.hint;
+  const hintOf = (p) => (p.id === "fixed" && plan.premed ? `${p.hint} With pre-med on, JABSOM's prerequisite courses are listed here too.` : p.hint);
   $("picker-hint").textContent = !active.length
     ? BASE_PRESETS[0].hint + " Click the filters above to narrow it down; several at once show courses that satisfy all of them."
     : active.length === 1
@@ -3187,7 +3473,8 @@ function renderPicker() {
     const c = course(code);
     const status = season ? seasonStatus(code, season) : "unknown";
     const pre = semIndex < 0 ? { ok: true, missing: [] } : prereqStatus(code, semIndex, view.pos, isSummer(sem));
-    return { code, c, status, pre, covers: coversOf(code, open), sem: inPlan.get(code) || null };
+    const e = difficulty ? diffFor(code, season) : null;
+    return { code, c, status, pre, covers: coversOf(code, open), sem: inPlan.get(code) || null, credits: c.c ? c.c[0] : null, diff: e ? e.d : null };
   });
   if (words.length) {
     rows = rows.filter((r) => {
@@ -3215,6 +3502,19 @@ function renderPicker() {
     || ((a.pre.ok === false && !a.pre.unsure) - (b.pre.ok === false && !b.pre.unsure))
     || (b.covers.length - a.covers.length)
     || a.code.localeCompare(b.code, undefined, { numeric: true }));
+  // A chosen sort replaces all of that: the list is ordered by it alone.
+  const how = PICKER_SORTS.find((o) => o.id === pickerSort);
+  if (how && how.id !== "best") {
+    const byCode = (a, b) => a.code.localeCompare(b.code, undefined, { numeric: true });
+    const byKey = (key, desc) => (a, b) => {
+      const x = key(a);
+      const y = key(b);
+      return x == null || y == null ? (x == null) - (y == null) : desc ? y - x : x - y;
+    };
+    rows.sort(how.id === "code" ? byCode
+      : how.id === "name" ? (a, b) => a.c.t.localeCompare(b.c.t) || byCode(a, b)
+        : (a, b) => byKey(how.key, how.desc)(a, b) || (how.then ? byKey(how.then)(a, b) : 0) || byCode(a, b));
+  }
 
   const list = $("picker-list");
   list.innerHTML = "";
@@ -3242,17 +3542,19 @@ function renderPicker() {
     const cr = r.c.c ? (r.c.c[0] === r.c.c[1] ? `${r.c.c[0]}` : `${r.c.c[0]}–${r.c.c[1]}`) : "?";
     row.appendChild(el("span", "pr-cr", `${cr} cr`));
     if (difficulty) {
-      const d = diffRated(r.code);
-      const few = !d && diffOf(r.code) ? diffOf(r.code).n : 0;
+      // What to expect in the semester being added to: its season's
+      // instructors where known ("in Fall"), else the course's average.
+      const e = diffFor(r.code, season);
+      const few = !e && diffOf(r.code) ? diffOf(r.code).n : 0;
       const cell = el("span", "pr-diff");
-      if (d) {
-        cell.appendChild(el("span", `tag tag-diff band-${diffBand(d.d)}`, d.d.toFixed(1)));
-        cell.appendChild(document.createTextNode(` ${DIFF_BAND_LABEL[diffBand(d.d)].replace(" than most", "")} (${d.n})`));
+      if (e) {
+        cell.appendChild(diffTag(e.d));
+        cell.appendChild(document.createTextNode(` ${DIFF_BAND_LABEL[diffBand(e.d)].replace(" than most", "")}${e.basis === "season" ? ` in ${season}` : ` (${e.c.n})`}`));
       } else {
         cell.classList.add("none");
         cell.textContent = few ? plural(few, "review") : "";
       }
-      cell.title = diffTip(r.code);
+      cell.title = diffTip(r.code, season);
       row.appendChild(cell);
     }
     const off = el("span", `pr-offered st-${r.status}`, star ? offering(r.code).label : "");
@@ -3402,9 +3704,6 @@ function renderDetail() {
   } else {
     body.appendChild(detailRow("Credits", String(creditsOf(item))));
   }
-  if (difficulty) {
-    body.appendChild(detailRow("Difficulty", difficultyNode(item.code)));
-  }
 
   const asSel = el("select");
   const options = asOptions();
@@ -3505,6 +3804,11 @@ function renderDetail() {
       ul.appendChild(li);
     });
     body.appendChild(detailRow("Rule check", ul));
+  }
+
+  $("detail-modal").classList.toggle("has-diff", !!difficulty);
+  if (difficulty) {
+    body.appendChild(difficultySection(item, sem, update));
   }
 
   const actions = el("div", "modal-actions");
@@ -3645,6 +3949,13 @@ function importPlan(file) {
 
 
 function wireControls() {
+  if ($("picker-sort")) {
+    $("picker-sort").addEventListener("change", () => {
+      pickerSort = $("picker-sort").value;
+      renderPicker();
+      $("picker-list").scrollTop = 0;
+    });
+  }
   $("track-select").addEventListener("change", (event) => {
     plan.track = event.target.value;
     renderAll();
@@ -3824,6 +4135,12 @@ async function init() {
           round(c);
         }
         c.by.forEach(round);
+        Object.values(c.seasons || {}).forEach((x) => {
+          if (x.d != null) {
+            round(x);
+          }
+          x.who.filter((w) => w.basis).forEach(round);
+        });
       });
     } catch (err) {
       difficulty = null;
