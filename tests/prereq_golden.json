@@ -319,7 +319,7 @@
               "type": "consent"
             },
             {
-              "op": "OR",
+              "op": "AND",
               "children": [
                 {
                   "course": "MBBE 402"

@@ -18,7 +18,9 @@ X, or both Y and Z" is a legitimate requirement that produces the same
 shape, so this is a *risk* flag for manual review, not an error list.
 """
 
+import argparse
 import json
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -26,6 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 IN_JSONL = ROOT / "data" / "courses.jsonl"
 OUT_REPORT = ROOT / "data" / "prereq_risk_report.txt"
 OUT_JSON = ROOT / "data" / "prereq_risk_flagged.json"
+GOLDEN_JSON = ROOT / "tests" / "prereq_golden.json"
 
 
 def find_mixed_or_nodes(node, hits):
@@ -98,8 +101,47 @@ def build_report(label, applicable_count, flagged) -> list[str]:
     return lines
 
 
+def check_golden(courses):
+    golden = json.loads(GOLDEN_JSON.read_text(encoding="utf-8"))
+    by_code = {course["code"]: course for course in courses if course["parse_status"] == "ok"}
+    fields = {
+        "prereq_raw": "prereq_raw",
+        "subject": "own_subject",
+        "prereq_tree": "expected_tree",
+        "prereq_parse_status": "expected_status",
+    }
+    mismatches = []
+    for entry in golden:
+        code = entry["code"]
+        course = by_code.get(code)
+        if course is None:
+            mismatches.append(f"{code}: missing parsed course")
+            continue
+        for field, expected_field in fields.items():
+            if field not in course or course[field] != entry[expected_field]:
+                mismatches.append(
+                    f"{code}: {field} expected {entry[expected_field]!r}, got {course.get(field)!r}"
+                )
+    if mismatches:
+        print("\n".join(mismatches), file=sys.stderr)
+        return 1
+    print(f"Checked {len(golden)} prerequisite goldens.")
+    return 0
+
+
 def main():
-    courses = [json.loads(line) for line in IN_JSONL.open(encoding="utf-8")]
+    parser = argparse.ArgumentParser(description="Audit prerequisite and corequisite data.")
+    parser.add_argument("--check", action="store_true", help="Check stored prerequisite goldens without writing reports.")
+    parser.add_argument("--courses", type=Path, default=IN_JSONL, help="Course JSONL input for --check.")
+    args = parser.parse_args()
+    if not args.check and args.courses != IN_JSONL:
+        parser.error("--courses requires --check")
+
+    with args.courses.open(encoding="utf-8") as source:
+        courses = [json.loads(line) for line in source]
+    if args.check:
+        return check_golden(courses)
+
     real = [c for c in courses if c["parse_status"] == "ok" and not c["is_alpha_parent"]]
 
     prereq_applicable = [c for c in real if c.get("prereq_raw")]
@@ -126,4 +168,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
