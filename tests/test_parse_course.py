@@ -10,31 +10,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import parse_course
 
 ROOT = Path(__file__).resolve().parent.parent
-PAGES_DIR = ROOT / "pages"
+FIXTURES_DIR = ROOT / "tests" / "fixtures" / "course_pages"
+SUBJECT_PAGES = [
+    pytest.param(path, id=f"{directory.name}/{path.stem}")
+    for directory in (FIXTURES_DIR, ROOT / "pages")
+    for path in sorted(directory.glob("*.html"))
+]
 GOLDEN = json.loads((ROOT / "tests" / "golden.json").read_text(encoding="utf-8"))
-
-
-def _page_html(subject_file):
-    path = PAGES_DIR / f"{subject_file}.html"
-    if not path.exists():
-        return None
-    return path.read_text(encoding="utf-8")
-
-
-def _courses_by_code(subject_file):
-    html = _page_html(subject_file)
-    if html is None:
-        return None
-    return {c["code"]: c for c in parse_course.parse_subject_page(html) if c["parse_status"] == "ok"}
 
 
 @pytest.mark.parametrize("entry", GOLDEN["courses"], ids=lambda e: e["code"])
 def test_golden_course(entry):
-    html = _page_html(entry["subject_file"])
-    if html is None:
-        pytest.skip(f"pages/{entry['subject_file']}.html not captured yet")
-
-    by_code = _courses_by_code(entry["subject_file"])
+    html = (FIXTURES_DIR / f"{entry['subject_file']}.html").read_text(encoding="utf-8")
+    by_code = {
+        course["code"]: course
+        for course in parse_course.parse_subject_page(html)
+        if course["parse_status"] == "ok"
+    }
     course = by_code.get(entry["code"])
     assert course is not None, f"{entry['code']} not found in {entry['subject_file']}.html"
 
@@ -45,20 +37,20 @@ def test_golden_course(entry):
         )
 
 
-@pytest.mark.parametrize("subject_file", sorted(p.stem for p in PAGES_DIR.glob("*.html")) if PAGES_DIR.exists() else [])
-def test_every_course_block_parses(subject_file):
+@pytest.mark.parametrize("page", SUBJECT_PAGES)
+def test_every_course_block_parses(page):
     """No course silently dropped: one parsed course per <h3> heading in the page."""
-    html = (PAGES_DIR / f"{subject_file}.html").read_text(encoding="utf-8")
+    html = page.read_text(encoding="utf-8")
     h3_count = len(re.findall(r"<h3>", html))
     courses = parse_course.parse_subject_page(html)
     assert len(courses) == h3_count, (
-        f"{subject_file}: {h3_count} <h3> tags but only {len(courses)} courses parsed"
+        f"{page.name}: {h3_count} <h3> tags but only {len(courses)} courses parsed"
     )
 
 
-@pytest.mark.parametrize("subject_file", sorted(p.stem for p in PAGES_DIR.glob("*.html")) if PAGES_DIR.exists() else [])
-def test_no_empty_required_fields(subject_file):
-    html = (PAGES_DIR / f"{subject_file}.html").read_text(encoding="utf-8")
+@pytest.mark.parametrize("page", SUBJECT_PAGES)
+def test_no_empty_required_fields(page):
+    html = page.read_text(encoding="utf-8")
     for c in parse_course.parse_subject_page(html):
         if c["parse_status"] != "ok":
             # A course whose heading didn't match the expected shape must still
